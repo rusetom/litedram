@@ -1,0 +1,41 @@
+#
+# Standalone LiteDRAM core for UltraScale+ component DDR5 PHY (USPCompoDDR5PHY).
+# Pad bundle matches dual sub-channel ``ddr5`` naming (A_/B_ prefixes), as on RDIMM-style testers.
+# Replace placeholder IO bank / pin_domain / vref maps with values from your Rev. 2.0 XDC.
+#
+{
+    "speedgrade": -2,
+    "cpu":        null,
+    "memtype":    "DDR5",
+    "uart":       "rs232",
+
+    "cmd_latency":     1,
+    "sdram_module":    "M329R8GA0BB0",
+    "sdram_module_nb": 4,
+    "sdram_rank_nb":   1,
+    "sdram_phy":       "USPCompoDDR5PHY",
+
+    "input_clk_freq":   100e6,
+    "sys_clk_freq":     200e6,
+    "iodelay_clk_freq": 200e6,
+
+    "ddr5_with_sub_channels": true,
+    "ddr5_ca_width":          7,
+    "ddr5_cs_n":              2,
+    "ddr5_dq_per_strobe":     4,
+    "ddr5_direct_control":    false,
+    "ddr5_per_dq_idelay":     true,
+
+    "usp_ddr5_io_banks": ["bank66", "bank67", "bank68"],
+    "usp_ddr5_clock_domains": ["sys_io", "sys2x_io", "sys2x_90_io", "sys4x_io", "sys4x_90_io"],
+
+    "cmd_buffer_depth": 16,
+
+    "user_ports": {
+        "axi" : {
+            "type": "axi",
+            "data_width": 128,
+            "id_width": 32,
+        }
+    },
+}

@@ -357,7 +357,7 @@ class USPCompoDDR5PHY(DDR5PHY):
         self.vref_cache = {}
 
         for prefix in prefixes:
-            pin_csr_mapping |= {
+            pin_csr_mapping.update({
                 f"{prefix}par": (CSRs[f"{prefix}pardly_update"].re, None),
                 f"{prefix}ca": (CSRs[f"{prefix}cadly_update"].re, None),
                 f"{prefix}cs_n": (CSRs[f"{prefix}csdly_update"].re, None),
@@ -369,7 +369,7 @@ class USPCompoDDR5PHY(DDR5PHY):
                     CSRs[f"{prefix}wdly_dqs_update"].re,
                     CSRs[f"{prefix}rdly_dqs_update"].re
                 ),
-            }
+            })
 
         self.pin_domains     = pin_domains
         self.pin_csr_mapping = pin_csr_mapping

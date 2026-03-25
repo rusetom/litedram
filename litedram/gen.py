@@ -25,10 +25,18 @@ Current version of the generator is limited to:
 - DDR3 on Lattice ECP5 FPGAs.
 - DDR2/DDR3 on Xilinx 7-Series FPGAs.
 - DDR4 on Xilinx Ultascale(+) FPGAs.
+- DDR5 (UltraScale+ component PHY) when using ``USPCompoDDR5PHY`` (e.g. RDIMM DDR5 Tester class designs).
 """
 
 import os
 import sys
+
+# Prefer this tree's ``litedram`` (contains ``phy.ddr5.uspphy``) over another checkout
+# earlier on PYTHONPATH (e.g. rowhammer-tester's ``third_party/litedram``).
+_litedram_dist = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _litedram_dist not in sys.path:
+    sys.path.insert(0, _litedram_dist)
+
 import math
 import struct
 import yaml
@@ -64,6 +72,9 @@ from litedram.frontend.bist import LiteDRAMBISTGenerator
 from litedram.frontend.bist import LiteDRAMBISTChecker
 from litedram.frontend.fifo import LiteDRAMFIFO
 from litedram.frontend.ecc import LiteDRAMNativePortECC
+
+from litedram.phy.ddr5.uspphy import USPCompoDDR5PHY
+from litedram.phy.ddr5.USPPHYCRG import USPPHYCRG
 
 # IOs/Interfaces -----------------------------------------------------------------------------------
 
@@ -113,7 +124,7 @@ def get_uart_fifo_ios():
     ]
 
 def get_dram_ios(core_config):
-    assert core_config["memtype"] in ["SDR", "DDR2", "DDR3", "DDR4"]
+    assert core_config["memtype"] in ["SDR", "DDR2", "DDR3", "DDR4", "DDR5"]
 
     # SDR.
     if core_config["memtype"] in ["SDR"]:
@@ -175,6 +186,50 @@ def get_dram_ios(core_config):
                 Subsignal("cke",     Pins(core_config["sdram_rank_nb"])),
                 Subsignal("odt",     Pins(core_config["sdram_rank_nb"])),
                 Subsignal("reset_n", Pins(1))
+            ),
+        ]
+
+    # DDR5 (dual sub-channel pad naming, compatible with e.g. Antmicro DDR5 Tester / RDIMM-style PHY).
+    if core_config["memtype"] == "DDR5":
+        with_sub = core_config.get("ddr5_with_sub_channels", True)
+        ca_w  = int(core_config.get("ddr5_ca_width", 7))
+        cs_n  = int(core_config.get("ddr5_cs_n", 2))
+        nb    = int(core_config["sdram_module_nb"])
+        dq_ps = int(core_config.get("ddr5_dq_per_strobe", 4))
+        dq_n  = nb * dq_ps
+        common = [
+            Subsignal("ck_t", Pins(1)),
+            Subsignal("ck_c", Pins(1)),
+            Subsignal("alert_n", Pins(1)),
+            Subsignal("reset_n", Pins(1)),
+        ]
+        if with_sub:
+            return [
+                ("ddr5", 0,
+                    *common,
+                    Subsignal("A_ca", Pins(ca_w)),
+                    Subsignal("B_ca", Pins(ca_w)),
+                    Subsignal("A_cs_n", Pins(cs_n)),
+                    Subsignal("B_cs_n", Pins(cs_n)),
+                    Subsignal("A_par", Pins(1)),
+                    Subsignal("B_par", Pins(1)),
+                    Subsignal("A_dq", Pins(dq_n)),
+                    Subsignal("B_dq", Pins(dq_n)),
+                    Subsignal("A_dqs_t", Pins(nb)),
+                    Subsignal("B_dqs_t", Pins(nb)),
+                    Subsignal("A_dqs_c", Pins(nb)),
+                    Subsignal("B_dqs_c", Pins(nb)),
+                ),
+            ]
+        return [
+            ("ddr5", 0,
+                *common,
+                Subsignal("ca", Pins(ca_w)),
+                Subsignal("cs_n", Pins(cs_n)),
+                Subsignal("par", Pins(1)),
+                Subsignal("dq", Pins(dq_n)),
+                Subsignal("dqs_t", Pins(nb)),
+                Subsignal("dqs_c", Pins(nb)),
             ),
         ]
 
@@ -273,6 +328,151 @@ def get_fifo_user_port_ios(_id, dw):
             Subsignal("out_data",  Pins(dw)),
         ),
     ]
+
+# USP DDR5 defaults (logical pin → clock domain / VREF key / IO bank for standalone core) ------------
+
+def _tuplify_pin_domains(raw):
+    if raw is None:
+        return None
+    out = {}
+    for k, v in raw.items():
+        if v is None:
+            out[k] = None
+            continue
+        w, r = v[0], v[1]
+        def as_tuple(x):
+            if x is None:
+                return None
+            return tuple(x)
+        out[k] = (as_tuple(w), as_tuple(r))
+    return out
+
+
+def default_usp_ddr5_pin_domains(with_sub_channels=True):
+    d = {
+        "ck_t": (("sys2x_io", "sys4x_io"), None),
+        "ck_c": (("sys2x_io", "sys4x_io"), None),
+        "reset_n": (("sys2x_io", "sys4x_io"), None),
+        "alert_n": (None, ("sys_io", "sys4x_io")),
+    }
+    if with_sub_channels:
+        for p in ("A_", "B_"):
+            d[p + "ca"] = (("sys2x_io", "sys4x_io"), None)
+            d[p + "par"] = (("sys2x_io", "sys4x_io"), None)
+            d[p + "cs_n"] = (("sys2x_io", "sys4x_io"), None)
+            d[p + "dq"] = (("sys2x_90_io", "sys4x_90_io"), ("sys_io", "sys4x_io"))
+            d[p + "dqs_t"] = (("sys2x_io", "sys4x_io"), ("sys_io", "sys4x_io"))
+            d[p + "dqs_c"] = (("sys2x_io", "sys4x_io"), ("sys_io", "sys4x_io"))
+    else:
+        d["ca"] = (("sys2x_io", "sys4x_io"), None)
+        d["par"] = (("sys2x_io", "sys4x_io"), None)
+        d["cs_n"] = (("sys2x_io", "sys4x_io"), None)
+        d["dq"] = (("sys2x_90_io", "sys4x_90_io"), ("sys_io", "sys4x_io"))
+        d["dqs_t"] = (("sys2x_io", "sys4x_io"), ("sys_io", "sys4x_io"))
+        d["dqs_c"] = (("sys2x_io", "sys4x_io"), ("sys_io", "sys4x_io"))
+    return d
+
+
+def default_usp_ddr5_pin_vref_mapping(core_config):
+    nb = int(core_config["sdram_module_nb"])
+    ca_w = int(core_config.get("ddr5_ca_width", 7))
+    cs_n = int(core_config.get("ddr5_cs_n", 2))
+    dq_ps = int(core_config.get("ddr5_dq_per_strobe", 4))
+    dq_n = nb * dq_ps
+    with_sub = core_config.get("ddr5_with_sub_channels", True)
+
+    def seq(prefix, n):
+        return [f"{prefix}{i}" for i in range(n)]
+
+    m = {
+        "ck_t": seq("vref_ck_t_", 1),
+        "ck_c": seq("vref_ck_c_", 1),
+        "alert_n": seq("vref_alert_", 1),
+        "reset_n": seq("vref_reset_", 1),
+    }
+    if with_sub:
+        for p in ("A_", "B_"):
+            m[p + "ca"] = seq(f"vref_{p}ca_", ca_w)
+            m[p + "cs_n"] = seq(f"vref_{p}cs_", cs_n)
+            m[p + "par"] = seq(f"vref_{p}par_", 1)
+            m[p + "dq"] = seq(f"vref_{p}dq_", dq_n)
+            m[p + "dqs_t"] = seq(f"vref_{p}dqs_t_", nb)
+            m[p + "dqs_c"] = seq(f"vref_{p}dqs_c_", nb)
+    else:
+        m["ca"] = seq("vref_ca_", ca_w)
+        m["cs_n"] = seq("vref_cs_", cs_n)
+        m["par"] = seq("vref_par_", 1)
+        m["dq"] = seq("vref_dq_", dq_n)
+        m["dqs_t"] = seq("vref_dqs_t_", nb)
+        m["dqs_c"] = seq("vref_dqs_c_", nb)
+    return m
+
+
+def default_usp_ddr5_pin_bank_mapping(core_config):
+    nb = int(core_config["sdram_module_nb"])
+    ca_w = int(core_config.get("ddr5_ca_width", 7))
+    cs_n = int(core_config.get("ddr5_cs_n", 2))
+    dq_ps = int(core_config.get("ddr5_dq_per_strobe", 4))
+    dq_n = nb * dq_ps
+    with_sub = core_config.get("ddr5_with_sub_channels", True)
+    banks = core_config.get("usp_ddr5_io_banks", ["bank66", "bank67", "bank68"])
+    b0, b1, b2 = banks[0], banks[min(1, len(banks) - 1)], banks[min(2, len(banks) - 1)]
+
+    def rep(bank, n):
+        return [bank] * n
+
+    m = {
+        "ck_t": rep(b0, 1),
+        "ck_c": rep(b0, 1),
+        "alert_n": rep(b1, 1),
+        "reset_n": rep(b1, 1),
+    }
+    if with_sub:
+        m["A_ca"] = rep(b0, ca_w)
+        m["B_ca"] = rep(b0, ca_w)
+        m["A_cs_n"] = rep(b1, cs_n)
+        m["B_cs_n"] = rep(b1, cs_n)
+        m["A_par"] = rep(b0, 1)
+        m["B_par"] = rep(b0, 1)
+        m["A_dq"] = rep(b2, dq_n)
+        m["B_dq"] = rep(b2, dq_n)
+        m["A_dqs_t"] = rep(b2, nb)
+        m["B_dqs_t"] = rep(b2, nb)
+        m["A_dqs_c"] = rep(b2, nb)
+        m["B_dqs_c"] = rep(b2, nb)
+    else:
+        m["ca"] = rep(b0, ca_w)
+        m["cs_n"] = rep(b1, cs_n)
+        m["par"] = rep(b0, 1)
+        m["dq"] = rep(b2, dq_n)
+        m["dqs_t"] = rep(b2, nb)
+        m["dqs_c"] = rep(b2, nb)
+    return m
+
+
+def apply_usp_ddr5_core_defaults(core_config):
+    if core_config.get("memtype") != "DDR5":
+        return
+    if core_config.get("sdram_phy") is not USPCompoDDR5PHY:
+        return
+    core_config.setdefault("ddr5_with_sub_channels", True)
+    core_config.setdefault("ddr5_ca_width", 7)
+    core_config.setdefault("ddr5_cs_n", 2)
+    core_config.setdefault("ddr5_dq_per_strobe", 4)
+    core_config.setdefault("usp_ddr5_io_banks", ["bank66", "bank67", "bank68"])
+    core_config.setdefault(
+        "usp_ddr5_clock_domains",
+        ["sys_io", "sys2x_io", "sys2x_90_io", "sys4x_io", "sys4x_90_io"],
+    )
+    if core_config.get("pin_domains") is not None:
+        core_config["pin_domains"] = _tuplify_pin_domains(core_config["pin_domains"])
+    else:
+        core_config["pin_domains"] = default_usp_ddr5_pin_domains(
+            core_config["ddr5_with_sub_channels"])
+    if core_config.get("pin_vref_mapping") is None:
+        core_config["pin_vref_mapping"] = default_usp_ddr5_pin_vref_mapping(core_config)
+    if core_config.get("pin_bank_mapping") is None:
+        core_config["pin_bank_mapping"] = default_usp_ddr5_pin_bank_mapping(core_config)
 
 # CRG ----------------------------------------------------------------------------------------------
 
@@ -425,7 +625,7 @@ class LiteDRAMUSDDRPHYCRG(Module):
 
 class LiteDRAMUSPDDRPHYCRG(Module):
     def __init__(self, platform, core_config):
-        assert core_config["memtype"] in ["DDR4"]
+        assert core_config["memtype"] in ["DDR4", "DDR5"]
         self.rst = Signal()
         self.clock_domains.cd_por       = ClockDomain(reset_less=True)
         self.clock_domains.cd_sys       = ClockDomain()
@@ -464,6 +664,16 @@ class LiteDRAMUSPDDRPHYCRG(Module):
         # IODelay Ctrl.
         self.submodules.idelayctrl = USPIDELAYCTRL(self.cd_iodelay, cd_sys=self.cd_sys)
 
+
+class LiteDRAMUSPDDR5PHYCRG(Module):
+    """MMCM `sys` + reference for delay ctrl, plus ``USPPHYCRG`` IO clock tree for ``USPCompoDDR5PHY``."""
+
+    def __init__(self, platform, core_config):
+        self.submodules.sys_mmc = LiteDRAMUSPDDRPHYCRG(platform, core_config)
+        banks = core_config["usp_ddr5_io_banks"]
+        self.submodules.phy = USPPHYCRG(core_config["sys_clk_freq"], banks)
+        self.phy.create_clock_domains(core_config["usp_ddr5_clock_domains"])
+
 # LiteDRAMCoreControl ------------------------------------------------------------------------------
 
 class LiteDRAMCoreControl(Module, AutoCSR):
@@ -476,6 +686,7 @@ class LiteDRAMCoreControl(Module, AutoCSR):
 class LiteDRAMCore(SoCCore):
     def __init__(self, platform, core_config, **kwargs):
         platform.add_extension(get_common_ios())
+        apply_usp_ddr5_core_defaults(core_config)
 
         # Parameters -------------------------------------------------------------------------------
         sys_clk_freq   = core_config["sys_clk_freq"]
@@ -529,6 +740,8 @@ class LiteDRAMCore(SoCCore):
 
         # CRG / Rate -------------------------------------------------------------------------------
         if isinstance(platform, SimPlatform):
+            if core_config["memtype"] == "DDR5":
+                raise ValueError("LiteDRAMCore simulation (--sim) does not support DDR5.")
             crg  = CRG(platform.request("clk"))
             rate = {"SDR" : "1:1", "DDR2": "1:2", "DDR3": "1:4", "DDR4": "1:4"}[core_config["memtype"]]
         elif core_config["sdram_phy"] in [litedram_phys.GENSDRPHY]:
@@ -546,6 +759,10 @@ class LiteDRAMCore(SoCCore):
         elif core_config["sdram_phy"] in [litedram_phys.USPDDRPHY]:
             crg  = LiteDRAMUSPDDRPHYCRG(platform, core_config)
             rate = {"DDR3": "1:4", "DDR4": "1:4"}[core_config["memtype"]]
+        elif core_config["sdram_phy"] in [litedram_phys.USPCompoDDR5PHY]:
+            assert core_config["memtype"] == "DDR5"
+            crg  = LiteDRAMUSPDDR5PHYCRG(platform, core_config)
+            rate = "1:4"
         self.submodules.crg = crg
 
         # DRAM -------------------------------------------------------------------------------------
@@ -615,6 +832,20 @@ class LiteDRAMCore(SoCCore):
                 iodelay_clk_freq = core_config["iodelay_clk_freq"],
                 cmd_latency      = core_config["cmd_latency"])
             self.ddrphy.settings.add_electrical_settings(**electrical_settings_kwargs)
+        elif core_config["sdram_phy"] in [litedram_phys.USPCompoDDR5PHY]:
+            assert core_config["memtype"] == "DDR5"
+            self.submodules.ddrphy = sdram_phy = core_config["sdram_phy"](
+                pads                  = platform.request("ddr5"),
+                iodelay_clk_freq      = core_config["iodelay_clk_freq"],
+                crg                   = crg.phy,
+                pin_vref_mapping      = core_config["pin_vref_mapping"],
+                pin_bank_mapping      = core_config["pin_bank_mapping"],
+                pin_domains           = core_config["pin_domains"],
+                with_sub_channels     = core_config.get("ddr5_with_sub_channels", True),
+                sys_clk_freq          = sys_clk_freq,
+                direct_control        = core_config.get("ddr5_direct_control", False),
+                with_per_dq_idelay    = core_config.get("ddr5_per_dq_idelay", True),
+            )
         else:
             raise NotImplementedError
 
@@ -816,15 +1047,53 @@ class LiteDRAMCore(SoCCore):
 
 # Build --------------------------------------------------------------------------------------------
 
+def _resolve_litedram_config_path(config_arg):
+    """Resolve YAML path: CWD-relative, then under this LiteDRAM tree ``examples/``."""
+    expanded = os.path.expanduser(config_arg)
+    if os.path.isfile(expanded):
+        return os.path.abspath(expanded)
+    abs_given = os.path.abspath(expanded)
+    if os.path.isfile(abs_given):
+        return abs_given
+    trials = [
+        os.path.normpath(os.path.join(_litedram_dist, config_arg)),
+        os.path.normpath(os.path.join(_litedram_dist, "examples", config_arg)),
+        os.path.normpath(os.path.join(_litedram_dist, "examples", os.path.basename(config_arg))),
+    ]
+    for p in trials:
+        if os.path.isfile(p):
+            return p
+    hint = os.path.join(_litedram_dist, "examples", "rdimm_ddr5_tester_usp.yml")
+    raise FileNotFoundError(
+        "YAML config not found: {!r} (cwd={!r}). "
+        "Use an absolute path, run from the repo root, or e.g. {!r}.".format(
+            config_arg, os.getcwd(), hint))
+
+
 def main():
-    parser = argparse.ArgumentParser(description="LiteDRAM standalone core generator")
+    parser = argparse.ArgumentParser(
+        description="LiteDRAM standalone core generator",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Notes:\n"
+            "  - Put the YAML path on a single shell line (a line break splits the command).\n"
+            "  - Verilog is always emitted under <output-dir>/gateware/<name>.v "
+            "(Vivado is not run unless you enable gateware compilation in Builder).\n"
+            "  - <output-dir> defaults to ./build relative to the current working directory.\n"
+            "Example:\n"
+            "  python3 gen.py examples/rdimm_ddr5_tester_usp.yml --name my_core\n"
+        ),
+    )
     builder_args(parser)
     parser.set_defaults(output_dir="build")
-    parser.add_argument("config", help="YAML config file")
+    parser.add_argument("config", help="YAML config file (path or name under litedram/examples/)")
     parser.add_argument("--sim",  action='store_true',     help="Integrate SDRAMPHYModel in core for simulation")
     parser.add_argument("--name", default="litedram_core", help="Standalone core/module name")
     args = parser.parse_args()
-    core_config = yaml.load(open(args.config).read(), Loader=yaml.Loader)
+    config_path = _resolve_litedram_config_path(args.config)
+    print("[litedram_gen] config: {}".format(os.path.abspath(config_path)))
+    with open(config_path) as f:
+        core_config = yaml.load(f.read(), Loader=yaml.Loader)
 
     # Convert YAML elements to Python/LiteX --------------------------------------------------------
     for k, v in core_config.items():
@@ -850,6 +1119,8 @@ def main():
         platform = XilinxPlatform("", io=[], toolchain="vivado")
     elif core_config["sdram_phy"] in [litedram_phys.USDDRPHY, litedram_phys.USPDDRPHY]:
         platform = XilinxPlatform("", io=[], toolchain="vivado")
+    elif core_config["sdram_phy"] in [litedram_phys.USPCompoDDR5PHY]:
+        platform = XilinxPlatform("", io=[], toolchain="vivado")
     else:
         raise ValueError("Unsupported SDRAM PHY: {}".format(core_config["sdram_phy"]))
 
@@ -859,6 +1130,12 @@ def main():
     soc     = LiteDRAMCore(platform, core_config, integrated_rom_size=0xC000)
     builder = Builder(soc, **builder_arguments)
     builder.build(build_name=args.name, regular_comb=False)
+    top = builder.soc.get_build_name()
+    vfile = os.path.join(builder.gateware_dir, top + ".v")
+    print("[litedram_gen] gateware dir: {}".format(builder.gateware_dir))
+    print("[litedram_gen] Verilog top:  {}".format(vfile))
+    if not os.path.isfile(vfile):
+        print("[litedram_gen] warning: expected file missing (build may have failed earlier)")
 
 if __name__ == "__main__":
     main()
